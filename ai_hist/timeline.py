@@ -142,21 +142,13 @@ def collect(
 def render_text(
     events: list[Event],
     out: TextIO = sys.stdout,
-    truncate: int = 120,
-    color: bool = True,
     verbose: bool = False,
+    color: bool = True,
 ) -> None:
     def c(code: str, text: str) -> str:
         return f"{code}{text}{_RESET}" if color else text
 
     term_width = shutil.get_terminal_size((120, 40)).columns
-
-    # Fixed-width prefix: "2026-04-19 21:39:33  claude_code   tool_result  [xxxxxxxx]  "
-    # 19 + 2 + 12 + 2 + 11 + 2 + 10 + 2 = 60 chars of chrome
-    _PREFIX_LEN = 19 + 2 + _TOOL_WIDTH + 2 + _ROLE_WIDTH + 2 + _SESSION_WIDTH + 2
-
-    # How many chars of content to show; fill the rest of the terminal
-    content_width = max(40, term_width - _PREFIX_LEN) if truncate == 0 else truncate
 
     prev_date = None
     for event in events:
@@ -176,12 +168,7 @@ def render_text(
 
         single_line = _WHITESPACE.sub(" ", event.content).strip()
 
-        if content_width > 0 and len(single_line) > content_width:
-            snippet = single_line[:content_width - 1] + "…"
-        else:
-            snippet = single_line
-
-        line = f"{ts}  {c(_BOLD, tool)}  {role_c}  {sess_c}  {snippet}"
+        line = f"{ts}  {c(_BOLD, tool)}  {role_c}  {sess_c}  {single_line}"
         out.write(line + "\n")
 
         if verbose and event.metadata:

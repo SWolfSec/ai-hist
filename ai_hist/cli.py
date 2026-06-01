@@ -89,13 +89,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Write output to a file instead of stdout.",
     )
     p.add_argument(
-        "--truncate",
-        type=int,
-        default=120,
-        metavar="N",
-        help="Text mode only: truncate content to N chars per line (default: 120, 0 = no truncate). JSON and CSV are never truncated.",
-    )
-    p.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI color codes in text output.",
@@ -183,13 +176,7 @@ def run(argv: list[str] | None = None) -> int:
             return 0
 
         if args.format == "text":
-            if args.truncate > 0:
-                print(
-                    f"note: content truncated to {args.truncate} chars per line in text mode "
-                    "(use --truncate 0 to disable, or --format json/csv for full content)",
-                    file=sys.stderr,
-                )
-            timeline.render_text(events, out=out, truncate=args.truncate, color=color, verbose=args.verbose)
+            timeline.render_text(events, out=out, verbose=args.verbose, color=color)
         elif args.format == "json":
             timeline.render_json(events, out=out)
         elif args.format == "csv":

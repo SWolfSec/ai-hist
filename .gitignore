@@ -41,6 +41,9 @@ htmlcov/
 *~
 .DS_Store
 
+# Demo data 
+demo/
+
 # Output files — these may contain sensitive conversation data
 *.jsonl.out
 timeline_*.json

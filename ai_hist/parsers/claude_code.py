@@ -13,15 +13,10 @@ logger = logging.getLogger(__name__)
 _CONTENT_TYPES = {"user", "assistant"}
 
 
-def _extract_text(content: str | list) -> str:
-    """Flatten all human-readable text from a message content field.
-
-    Handles plain strings, text blocks, thinking blocks, tool_use (extracts
-    command/args), and tool_result payloads.
-    """
+def _extract_assistant_text(content: str | list) -> str:
+    """Extract only text and thinking blocks from an assistant message."""
     if isinstance(content, str):
         return content.strip()
-
     parts: list[str] = []
     for block in content:
         if not isinstance(block, dict):
@@ -31,28 +26,21 @@ def _extract_text(content: str | list) -> str:
             parts.append(block.get("text", ""))
         elif btype == "thinking":
             parts.append(f"[thinking] {block.get('thinking', '')}")
-        elif btype == "tool_use":
-            name = block.get("name", "")
-            inp = block.get("input", {})
-            if name == "Bash" and isinstance(inp, dict):
-                cmd = inp.get("command", "")
-                desc = inp.get("description", "")
-                line = f"[tool: {name}] {desc}: {cmd}" if desc else f"[tool: {name}] {cmd}"
-            elif isinstance(inp, dict):
-                args = ", ".join(f"{k}={v!r}" for k, v in inp.items() if isinstance(v, str))
-                line = f"[tool: {name}] {args}"
-            else:
-                line = f"[tool: {name}]"
-            parts.append(line)
-        elif btype == "tool_result":
-            inner = block.get("content", "")
-            if isinstance(inner, str):
-                parts.append(f"[tool_result] {inner}")
-            elif isinstance(inner, list):
-                for item in inner:
-                    if isinstance(item, dict) and item.get("type") == "text":
-                        parts.append(f"[tool_result] {item.get('text', '')}")
     return "\n".join(p for p in parts if p).strip()
+
+
+def _format_tool_use(block: dict) -> str:
+    """Format a single tool_use block into a readable string."""
+    name = block.get("name", "")
+    inp = block.get("input", {})
+    if name == "Bash" and isinstance(inp, dict):
+        cmd = inp.get("command", "")
+        desc = inp.get("description", "")
+        return f"[tool: {name}] {desc}: {cmd}" if desc else f"[tool: {name}] {cmd}"
+    if isinstance(inp, dict):
+        args = ", ".join(f"{k}={v!r}" for k, v in inp.items() if isinstance(v, str))
+        return f"[tool: {name}] {args}"
+    return f"[tool: {name}]"
 
 
 def _extract_user_text_only(content: str | list) -> str:
@@ -131,21 +119,28 @@ class ClaudeCodeParser(Parser):
 
                     role = msg.get("role", rtype)
 
-                    # For user turns, separate direct text from tool result payloads.
-                    # Tool results are returned by the harness, not typed by the user;
-                    # emitting them as "user" events is misleading in a forensic view.
                     raw_content = msg.get("content", "")
                     if role == "user":
+                        # Separate direct user text from tool result payloads.
+                        # Tool results are harness responses, not user input.
                         user_text = _extract_user_text_only(raw_content)
                         tool_text = _extract_tool_results(raw_content)
                         if user_text:
                             events.append(_make_event(ts, self.name, "user", user_text, session_id, path, record, msg))
                         if tool_text:
                             events.append(_make_event(ts, self.name, "tool_result", tool_text, session_id, path, record, msg))
-                    else:
-                        content = _extract_text(raw_content)
-                        if content:
-                            events.append(_make_event(ts, self.name, role, content, session_id, path, record, msg))
+                    elif role == "assistant":
+                        # Emit text/thinking as assistant events and each tool_use
+                        # block as a separate tool_use event so --role tool_use works.
+                        text = _extract_assistant_text(raw_content)
+                        if text:
+                            events.append(_make_event(ts, self.name, "assistant", text, session_id, path, record, msg))
+                        for block in (raw_content if isinstance(raw_content, list) else []):
+                            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                                continue
+                            tool_content = _format_tool_use(block)
+                            if tool_content:
+                                events.append(_make_event(ts, self.name, "tool_use", tool_content, session_id, path, record, msg))
 
         except OSError as e:
             logger.warning("Cannot read %s: %s", path, e)

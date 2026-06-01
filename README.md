@@ -56,14 +56,11 @@ ai-hist --role tool_use
 # Narrow to a date range
 ai-hist --since 2026-04-01 --until 2026-04-30
 
-# Write to a file (json and csv write full content without truncation)
+# Write to a file
 ai-hist --format json --output timeline.json
 ai-hist --format csv  --output timeline.csv
 
-# Full content in the terminal
-ai-hist --truncate 0
-
-# Show cwd, model, git branch alongside each event
+# Include metadata (cwd, model, git branch) alongside each event
 ai-hist --verbose
 ```
 
@@ -106,9 +103,9 @@ ai-hist --file /mnt/case/.claude/projects/foo/session.jsonl --format json
 
 ## Output formats
 
-**`text`** (default): one line per event, content truncated to 120 chars. `--truncate 0` disables that; `--no-color` for piping.
+**`text`** (default): one line per event. Use `--no-color` when piping.
 
-**`json`** and **`csv`** write the full `content` field without cutting. The `json` output is an array of objects; `csv` columns are `timestamp, tool, role, session_id, source_file, content`.
+**`json`** and **`csv`** write the full `content` field. The `json` output is an array of objects; `csv` columns are `timestamp, tool, role, session_id, source_file, content`.
 
 ## Planned
 
