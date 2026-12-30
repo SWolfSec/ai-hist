@@ -2,65 +2,18 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 from ai_hist.models import Event
 from ai_hist.parsers.base import Parser
+from ai_hist.parsers.common import parse_timestamp
 
 logger = logging.getLogger(__name__)
 
-_CONTENT_TYPES = {"user", "assistant"}
-
-
-def _extract_assistant_text(content: str | list) -> str:
-    """Extract only text and thinking blocks from an assistant message."""
-    if isinstance(content, str):
-        return content.strip()
-    parts: list[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        btype = block.get("type")
-        if btype == "text":
-            parts.append(block.get("text", ""))
-        elif btype == "thinking":
-            parts.append(f"[thinking] {block.get('thinking', '')}")
-    return "\n".join(p for p in parts if p).strip()
-
-
-def _format_tool_use(block: dict) -> str:
-    """Format a single tool_use block into a readable string."""
-    name = block.get("name", "")
-    inp = block.get("input", {})
-    if name == "Bash" and isinstance(inp, dict):
-        cmd = inp.get("command", "")
-        desc = inp.get("description", "")
-        return f"[tool: {name}] {desc}: {cmd}" if desc else f"[tool: {name}] {cmd}"
-    if isinstance(inp, dict):
-        args = ", ".join(f"{k}={v!r}" for k, v in inp.items() if isinstance(v, str))
-        return f"[tool: {name}] {args}"
-    return f"[tool: {name}]"
-
-
-def _extract_user_text_only(content: str | list) -> str:
-    """Extract only direct user-typed text, no tool results."""
-    if isinstance(content, str):
-        return content.strip()
-    parts: list[str] = []
-    for block in content:
-        if not isinstance(block, dict):
-            continue
-        if block.get("type") == "text":
-            parts.append(block.get("text", ""))
-    return "\n".join(p for p in parts if p).strip()
-
-
-def _parse_ts(ts: str) -> datetime | None:
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except (ValueError, AttributeError):
-        return None
+_RECORD_TYPES = {"user", "assistant", "system"}
+_METADATA_KEYS = ("cwd", "gitBranch", "version", "permissionMode", "isSidechain", "agentId")
 
 
 class ClaudeCodeParser(Parser):
@@ -76,167 +29,184 @@ class ClaudeCodeParser(Parser):
         return self.home / ".claude" / "history.jsonl"
 
     def is_available(self) -> bool:
-        return self._projects_dir.exists()
+        # history.jsonl can outlive the sessions, so either one is enough.
+        return self._projects_dir.exists() or self._history_file.exists()
 
     def parse(self) -> list[Event]:
         events: list[Event] = []
-        session_ids = set()
+        for path in sorted(self._projects_dir.rglob("*.jsonl")):
+            events.extend(self._parse_session(path))
 
-        jsonl_files = list(self._projects_dir.rglob("*.jsonl"))
-        for path in jsonl_files:
-            session_id = path.stem
-            session_ids.add(session_id)
-            events.extend(self._parse_session_file(path, session_id))
-
-        events.extend(self._parse_history(known_sessions=session_ids))
+        if self._history_file.exists():
+            # A prompt is in both places while its session file exists. Keep the history
+            # entry only for sessions that were deleted or can't be read.
+            recovered = {event.session_id for event in events}
+            history = self._parse_history(self._history_file)
+            events.extend(e for e in history if e.session_id not in recovered)
         return events
 
-    def _parse_session_file(self, path: Path, session_id: str) -> list[Event]:
+    def parse_file(self, path: Path) -> list[Event]:
+        if path.name == "history.jsonl":
+            return self._parse_history(path)
+        return self._parse_session(path)
+
+    def _parse_session(self, path: Path) -> list[Event]:
         events: list[Event] = []
-        try:
-            with path.open(encoding="utf-8", errors="replace") as f:
-                for lineno, line in enumerate(f, 1):
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        logger.debug("JSON parse error %s line %d", path, lineno)
-                        continue
+        undated = 0
+        for record in _read_jsonl(path):
+            if record.get("type") not in _RECORD_TYPES:
+                continue
+            entries = list(_split_record(record))
+            if not entries:
+                continue
+            timestamp = parse_timestamp(record.get("timestamp"))
+            if timestamp is None:
+                undated += 1
+                continue
 
-                    rtype = record.get("type")
-                    if rtype not in _CONTENT_TYPES:
-                        continue
+            metadata = {key: record[key] for key in _METADATA_KEYS if key in record}
+            message = record.get("message")
+            if isinstance(message, dict) and "model" in message:
+                metadata["model"] = message["model"]
 
-                    ts = _parse_ts(record.get("timestamp", ""))
-                    if ts is None:
-                        continue
-
-                    msg = record.get("message", {})
-                    if not isinstance(msg, dict):
-                        continue
-
-                    role = msg.get("role", rtype)
-
-                    raw_content = msg.get("content", "")
-                    if role == "user":
-                        # Separate direct user text from tool result payloads.
-                        # Tool results are harness responses, not user input.
-                        user_text = _extract_user_text_only(raw_content)
-                        tool_text = _extract_tool_results(raw_content)
-                        if user_text:
-                            events.append(_make_event(ts, self.name, "user", user_text, session_id, path, record, msg))
-                        if tool_text:
-                            events.append(_make_event(ts, self.name, "tool_result", tool_text, session_id, path, record, msg))
-                    elif role == "assistant":
-                        # Emit text/thinking as assistant events and each tool_use
-                        # block as a separate tool_use event so --role tool_use works.
-                        text = _extract_assistant_text(raw_content)
-                        if text:
-                            events.append(_make_event(ts, self.name, "assistant", text, session_id, path, record, msg))
-                        for block in (raw_content if isinstance(raw_content, list) else []):
-                            if not isinstance(block, dict) or block.get("type") != "tool_use":
-                                continue
-                            tool_content = _format_tool_use(block)
-                            if tool_content:
-                                events.append(_make_event(ts, self.name, "tool_use", tool_content, session_id, path, record, msg))
-
-        except OSError as e:
-            logger.warning("Cannot read %s: %s", path, e)
-        return events
-
-    def _parse_history(self, known_sessions: set[str]) -> list[Event]:
-        """Parse ~/.claude/history.jsonl.
-
-        Skips entries whose sessionId already has a full JSONL file, since those
-        prompts appear there verbatim. Only surfaces prompts from sessions whose
-        JSONL file has been deleted or pruned.
-        """
-        if not self._history_file.exists():
-            return []
-        events: list[Event] = []
-        try:
-            with self._history_file.open(encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    session_id = record.get("sessionId", "")
-                    if session_id in known_sessions:
-                        continue
-
-                    ts_ms = record.get("timestamp")
-                    if not isinstance(ts_ms, (int, float)):
-                        continue
-                    ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
-
-                    display = record.get("display", "").strip()
-                    if not display:
-                        continue
-
-                    meta: dict = {}
-                    if "project" in record:
-                        meta["project"] = record["project"]
-
-                    events.append(Event(
-                        timestamp=ts,
+            # A subagent has its own file but carries the ID of the session that started it.
+            session_id = str(record.get("sessionId") or path.stem)
+            for role, content, extra in entries:
+                events.append(
+                    Event(
+                        timestamp=timestamp,
                         tool=self.name,
-                        role="user",
-                        content=display,
+                        role=role,
+                        content=content,
                         session_id=session_id,
-                        source_file=self._history_file,
-                        metadata=meta,
-                    ))
-        except OSError as e:
-            logger.warning("Cannot read history.jsonl: %s", e)
+                        source_file=path,
+                        metadata={**metadata, **extra},
+                    )
+                )
+        if undated:
+            logger.warning("%s: skipped %d records without a valid timestamp", path, undated)
+        return events
+
+    def _parse_history(self, path: Path) -> list[Event]:
+        """Parse history.jsonl, which holds one line per prompt and no replies."""
+        events: list[Event] = []
+        unusable = 0
+        for record in _read_jsonl(path):
+            timestamp = parse_timestamp(record.get("timestamp"))
+            display = record.get("display")
+            if timestamp is None or not isinstance(display, str):
+                unusable += 1
+                continue
+            if not display.strip():
+                continue
+            events.append(
+                Event(
+                    timestamp=timestamp,
+                    tool=self.name,
+                    role="user",
+                    content=display.strip(),
+                    session_id=str(record.get("sessionId") or ""),
+                    source_file=path,
+                    metadata={"project": record["project"]} if "project" in record else {},
+                )
+            )
+        if unusable:
+            logger.warning("%s: skipped %d records without a prompt or time", path, unusable)
         return events
 
 
-def _extract_tool_results(content: str | list) -> str:
+def _read_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    """Yield the JSON objects in a file. A damaged line is counted, not fatal."""
+    damaged = 0
+    try:
+        with path.open(encoding="utf-8", errors="replace") as file:
+            for line in file:
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except (json.JSONDecodeError, RecursionError):
+                    damaged += 1
+                    continue
+                if isinstance(record, dict):
+                    yield record
+                else:
+                    damaged += 1
+    except OSError as e:
+        logger.warning("Cannot read %s: %s", path, e)
+    if damaged:
+        logger.warning("%s: skipped %d damaged lines", path, damaged)
+
+
+def _split_record(record: dict[str, Any]) -> Iterator[tuple[str, str, dict[str, Any]]]:
+    """Yield (role, content, metadata) for each event in one session record.
+
+    Claude Code stores tool results as "user" messages, and puts text and tool calls in the
+    same "assistant" message. They are split here so each role can be filtered on its own.
+    """
+    if record["type"] == "system":
+        content = record.get("content")
+        if isinstance(content, str) and content.strip():
+            yield "system", content.strip(), _pick(record, subtype="subtype")
+        return
+
+    message = record.get("message")
+    if not isinstance(message, dict):
+        return
+    role = str(message.get("role") or record["type"])
+    content = message.get("content")
     if isinstance(content, str):
-        return ""
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return
+    blocks = [block for block in content if isinstance(block, dict)]
+
+    text = _join_text(blocks)
+    if text:
+        yield role, text, {}
+    for block in blocks:
+        if block.get("type") == "tool_use":
+            yield "tool_use", _format_tool_use(block), _pick(block, tool_use_id="id")
+        elif block.get("type") == "tool_result":
+            result = block.get("content")
+            output = result.strip() if isinstance(result, str) else _join_text(result)
+            if output:
+                extra = _pick(block, tool_use_id="tool_use_id", is_error="is_error")
+                yield "tool_result", output, extra
+
+
+def _pick(source: dict[str, Any], **names: str) -> dict[str, Any]:
+    """Copy keys that exist in `source`, as output_name="source_name"."""
+    return {new: source[old] for new, old in names.items() if old in source}
+
+
+def _join_text(blocks: Any) -> str:
+    """Join text and thinking blocks. Images become a marker, so they aren't lost silently."""
     parts: list[str] = []
-    for block in content:
-        if not isinstance(block, dict) or block.get("type") != "tool_result":
+    for block in blocks if isinstance(blocks, list) else []:
+        if not isinstance(block, dict):
             continue
-        inner = block.get("content", "")
-        if isinstance(inner, str):
-            parts.append(inner)
-        elif isinstance(inner, list):
-            for item in inner:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    parts.append(item.get("text", ""))
-    return "\n".join(p for p in parts if p).strip()
+        kind = block.get("type")
+        if kind == "text":
+            parts.append(str(block.get("text") or ""))
+        elif kind == "thinking" and block.get("thinking"):
+            parts.append(f"[thinking] {block['thinking']}")
+        elif kind == "image":
+            parts.append("[image]")
+    return "\n".join(part for part in parts if part).strip()
 
 
-def _make_event(
-    ts: datetime,
-    tool: str,
-    role: str,
-    content: str,
-    session_id: str,
-    path: Path,
-    record: dict,
-    msg: dict,
-) -> Event:
-    meta: dict = {}
-    for key in ("cwd", "gitBranch", "version", "permissionMode"):
-        if key in record:
-            meta[key] = record[key]
-    if "model" in msg:
-        meta["model"] = msg["model"]
-    return Event(
-        timestamp=ts,
-        tool=tool,
-        role=role,
-        content=content,
-        session_id=session_id,
-        source_file=path,
-        metadata=meta,
+def _format_tool_use(block: dict[str, Any]) -> str:
+    name = block.get("name", "")
+    arguments = block.get("input")
+    if not isinstance(arguments, dict):
+        return f"[tool: {name}]"
+    if name == "Bash":
+        command = arguments.get("command", "")
+        description = arguments.get("description")
+        return f"[tool: {name}] " + (f"{description}: {command}" if description else str(command))
+    formatted = ", ".join(
+        f"{key}={value!r}" if isinstance(value, str) else f"{key}={json.dumps(value)}"
+        for key, value in arguments.items()
     )
+    return f"[tool: {name}] {formatted}".rstrip()

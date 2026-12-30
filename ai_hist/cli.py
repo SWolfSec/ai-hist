@@ -1,31 +1,38 @@
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, date, datetime, time
 from pathlib import Path
+from typing import TextIO
 
-
+from ai_hist import __version__, timeline
+from ai_hist.models import Event
 from ai_hist.parsers import ALL_PARSERS, PARSER_MAP
-from ai_hist import timeline
+
+_ROLES = ["user", "assistant", "system", "tool_use", "tool_result"]
 
 
-def _parse_datetime(s: str) -> datetime:
-    for fmt in (
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d",
-    ):
-        try:
-            return datetime.strptime(s, fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
+def _parse_datetime(text: str, day_time: time = time.min) -> datetime:
+    """Parse an ISO 8601 date or time. `day_time` applies when only a date is given."""
     try:
-        return datetime.fromisoformat(s)
+        return datetime.combine(date.fromisoformat(text), day_time, tzinfo=UTC)
     except ValueError:
-        raise argparse.ArgumentTypeError(f"Unrecognised datetime format: {s!r}. Use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS")
+        pass
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"Unrecognised datetime format: {text!r}. Use YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS"
+        ) from None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _parse_until(text: str) -> datetime:
+    return _parse_datetime(text, day_time=time.max)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -33,6 +40,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="ai-hist",
         description="Forensic timeline of local AI tool activity.",
     )
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument(
         "--tools",
         metavar="TOOL[,TOOL...]",
@@ -41,10 +49,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--root",
         metavar="DIR",
+        type=Path,
         help=(
-            "Treat DIR as the home directory for all path resolution. "
-            "Use this when analysing a forensic image or a non-standard install location "
-            "(e.g. --root /Volumes/evidence/Users/john)."
+            "Use DIR as the home directory. For a forensic image or a copied profile, "
+            "such as --root /Volumes/evidence/Users/john."
         ),
     )
     p.add_argument(
@@ -52,30 +60,31 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="FILE",
         dest="files",
         action="append",
+        type=Path,
         help=(
-            "Parse a specific artifact file directly, bypassing normal discovery. "
-            "Can be repeated. Accepts .jsonl session files, history.jsonl, "
-            "state.vscdb (Cursor), state_5.sqlite or logs_2.sqlite (Codex). "
-            "Example: --file /mnt/evidence/.claude/projects/foo/session.jsonl"
+            "Parse one artifact instead of searching a home directory. Can be repeated. "
+            "Accepts Claude Code .jsonl files, state.vscdb (Cursor), and state_5.sqlite "
+            "or logs_2.sqlite (Codex)."
         ),
     )
     p.add_argument(
         "--since",
         type=_parse_datetime,
         metavar="DATETIME",
-        help="Include events on or after this date/time (UTC). E.g. 2026-04-01 or 2026-04-01T09:00:00",
+        help="Start of the range, such as 2026-04-01 or 2026-04-01T09:00. UTC unless you add "
+        "an offset.",
     )
     p.add_argument(
         "--until",
-        type=_parse_datetime,
+        type=_parse_until,
         metavar="DATETIME",
-        help="Include events on or before this date/time (UTC).",
+        help="End of the range. A date without a time includes that whole day.",
     )
     p.add_argument(
         "--role",
-        choices=["user", "assistant", "system", "tool_use", "tool_result", "all"],
+        choices=[*_ROLES, "all"],
         default="all",
-        help="Filter by message role (default: all).",
+        help="Show one kind of event (default: all).",
     )
     p.add_argument(
         "--format",
@@ -86,111 +95,116 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--output",
         metavar="FILE",
-        help="Write output to a file instead of stdout.",
+        type=Path,
+        help="Write to a file instead of stdout. A new file is readable only by you.",
     )
-    p.add_argument(
-        "--no-color",
-        action="store_true",
-        help="Disable ANSI color codes in text output.",
-    )
+    p.add_argument("--no-color", action="store_true", help="Disable colors in text output.")
     p.add_argument(
         "--verbose",
         action="store_true",
-        help="Show metadata (cwd, model, branch) alongside each event.",
+        help="Show metadata (cwd, model, branch) under each event in text output.",
     )
     p.add_argument(
         "--list-tools",
         action="store_true",
-        help="Show all supported tools and whether they are available on this system.",
-    )
-    p.add_argument(
-        "--debug",
-        action="store_true",
-        help="Enable debug logging.",
+        help="List the supported tools and whether each one left history here or under --root.",
     )
     return p
+
+
+def _list_tools(root: Path | None) -> None:
+    print(f"{'Tool':<16}  {'Display Name':<22}  {'Available':<10}  Status")
+    print("-" * 68)
+    for parser_class in ALL_PARSERS:
+        available = "yes" if parser_class(home=root).is_available() else "no"
+        status = "stable" if parser_class.stable else "incomplete"
+        print(
+            f"{parser_class.name:<16}  {parser_class.display_name:<22}  {available:<10}  {status}"
+        )
+
+
+def _open_output(path: Path) -> TextIO:
+    # The timeline can contain secrets, so a new file is private to the current user.
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    return open(descriptor, "w", encoding="utf-8", errors="backslashreplace", newline="")
+
+
+def _render(events: list[Event], args: argparse.Namespace, out: TextIO) -> None:
+    if args.format == "json":
+        timeline.render_json(events, out=out)
+    elif args.format == "csv":
+        timeline.render_csv(events, out=out)
+    else:
+        color = not args.no_color and "NO_COLOR" not in os.environ and out.isatty()
+        timeline.render_text(events, out=out, verbose=args.verbose, color=color)
 
 
 def run(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.WARNING,
-        format="%(levelname)s  %(name)s  %(message)s",
-    )
-
+    root: Path | None = args.root.expanduser().resolve() if args.root else None
+    if root and not root.is_dir():
+        parser.error(f"--root is not a directory: {root}")
     if args.list_tools:
-        print(f"{'Tool':<16}  {'Display Name':<22}  {'Available':<10}  Status")
-        print("-" * 68)
-        for cls in ALL_PARSERS:
-            inst = cls()
-            avail = "yes" if inst.is_available() else "no"
-            status = "stable" if cls.stable else "incomplete"
-            print(f"{inst.name:<16}  {inst.display_name:<22}  {avail:<10}  {status}")
+        _list_tools(root)
         return 0
 
-    tools = [t.strip() for t in args.tools.split(",")] if args.tools else None
-    if tools:
-        unknown = [t for t in tools if t not in PARSER_MAP]
-        if unknown:
-            print(f"Unknown tool(s): {', '.join(unknown)}. Available: {', '.join(PARSER_MAP)}", file=sys.stderr)
-            return 1
+    tools = [name.strip() for name in args.tools.split(",")] if args.tools else None
+    unknown = [name for name in tools or [] if name not in PARSER_MAP]
+    if unknown:
+        parser.error(f"unknown tool: {', '.join(unknown)}. Available: {', '.join(PARSER_MAP)}")
 
-    root = Path(args.root).expanduser().resolve() if args.root else None
-    if root and not root.is_dir():
-        print(f"--root path does not exist or is not a directory: {root}", file=sys.stderr)
-        return 1
-
-    files = [Path(f).expanduser().resolve() for f in args.files] if args.files else None
+    files = [path.expanduser().resolve() for path in args.files or []]
     if files and (tools or root):
-        print("--file cannot be combined with --tools or --root", file=sys.stderr)
-        return 1
+        parser.error("--file cannot be combined with --tools or --root")
+    for path in files:
+        if not path.is_file():
+            parser.error(f"file not found: {path}")
+        if timeline.detect_parser(path) is None:
+            parser.error(f"unsupported file: {path}")
 
-    roles: set[str] | None = None if args.role == "all" else {args.role}
+    output: Path | None = args.output.expanduser().resolve() if args.output else None
+    if output in files:
+        parser.error("--output would overwrite an input file")
 
     events = timeline.collect(
         tools=tools,
         since=args.since,
         until=args.until,
-        roles=roles,
+        roles=None if args.role == "all" else {args.role},
         home=root,
-        files=files,
+        files=files or None,
     )
+    if not events:
+        print("No events found.", file=sys.stderr)
 
-    out_file = None
+    if output is None:
+        # History can hold characters that the terminal's encoding can't represent.
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            sys.stdout.reconfigure(errors="backslashreplace")
+        _render(events, args, sys.stdout)
+        return 0
     try:
-        if args.output:
-            out_file = open(args.output, "w", encoding="utf-8")
-            out = out_file
-        else:
-            out = sys.stdout
-
-        color = not args.no_color and args.format == "text" and os.isatty(sys.stdout.fileno())
-
-        if not events:
-            if args.format == "text":
-                print("No events found matching the given filters.", file=sys.stderr)
-            elif args.format == "json":
-                out.write("[]\n")
-            return 0
-
-        if args.format == "text":
-            timeline.render_text(events, out=out, verbose=args.verbose, color=color)
-        elif args.format == "json":
-            timeline.render_json(events, out=out)
-        elif args.format == "csv":
-            timeline.render_csv(events, out=out)
-
-    finally:
-        if out_file:
-            out_file.close()
-
+        with _open_output(output) as out:
+            _render(events, args, out)
+    except OSError as e:
+        print(f"Cannot write {output}: {e.strerror}", file=sys.stderr)
+        return 1
     return 0
 
 
 def main() -> None:
-    sys.exit(run())
+    try:
+        code = run()
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader closed early, as in `ai-hist | head`. Python flushes stdout again at
+        # exit, so point it somewhere that accepts the write.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = 1
+    sys.exit(code)
 
 
 if __name__ == "__main__":

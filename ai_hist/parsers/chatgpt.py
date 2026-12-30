@@ -1,76 +1,31 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
-import os
 import subprocess
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ai_hist.models import Event
 from ai_hist.parsers.base import Parser
+from ai_hist.parsers.common import parse_timestamp
 
 logger = logging.getLogger(__name__)
 
-_KEYCHAIN_SERVICES = [
+_KEYCHAIN_SERVICES = (
     "ChatGPT Safe Storage",
     "com.openai.chat Safe Storage",
     "Electron Safe Storage",
-]
+)
 
-# Electron safeStorage on macOS: AES-128-CBC, key derived via PBKDF2-SHA1
-# File header: b"v10" + 16-byte IV + ciphertext
-_ELECTRON_PREFIX = b"v10"
-_PBKDF2_SALT = b"saltysalt"
-_PBKDF2_ITERATIONS = 1003
-_KEY_LEN = 16
-
-
-def _get_keychain_password() -> bytes | None:
-    for svc in _KEYCHAIN_SERVICES:
-        try:
-            result = subprocess.run(
-                ["security", "find-generic-password", "-w", "-s", svc],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip().encode()
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            continue
-    return None
-
-
-def _derive_key(password: bytes) -> bytes:
-    import hashlib
-    return hashlib.pbkdf2_hmac("sha1", password, _PBKDF2_SALT, _PBKDF2_ITERATIONS, _KEY_LEN)
-
-
-def _decrypt_file(path: Path, key: bytes) -> str | None:
-    try:
-        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-        from cryptography.hazmat.backends import default_backend
-    except ImportError:
-        logger.debug("cryptography not installed; skipping ChatGPT decryption")
-        return None
-
-    try:
-        raw = path.read_bytes()
-        if not raw.startswith(_ELECTRON_PREFIX):
-            return None
-        iv = raw[3:19]
-        ciphertext = raw[19:]
-        cipher = Cipher(algorithms.AES(key), modes.CBC(iv), backend=default_backend())
-        dec = cipher.decryptor()
-        plaintext = dec.update(ciphertext) + dec.finalize()
-        # PKCS7 unpadding
-        pad = plaintext[-1]
-        plaintext = plaintext[:-pad]
-        return plaintext.decode("utf-8", errors="replace")
-    except Exception as e:
-        logger.debug("Decryption failed for %s: %s", path, e)
-        return None
+# Assumed layout: Electron safeStorage on macOS. AES-128-CBC with a PBKDF2-SHA1 key, stored
+# as b"v10" + 16-byte IV + ciphertext. Not yet checked against a real install.
+_PREFIX = b"v10"
+_SALT = b"saltysalt"
+_ITERATIONS = 1003
+_KEY_LENGTH = 16
+_BLOCK_SIZE = 16
 
 
 class ChatGPTParser(Parser):
@@ -86,71 +41,102 @@ class ChatGPTParser(Parser):
         return self._base.exists()
 
     def parse(self) -> list[Event]:
-        if not self.is_available():
-            return []
-
-        key_bytes = _get_keychain_password()
-        derived_key = _derive_key(key_bytes) if key_bytes else None
+        # The Keychain belongs to whoever runs this tool. Its key is only right for that
+        # person's own files, so don't ask for it when examining another home directory.
+        key = _get_keychain_key() if self.home.resolve() == Path.home().resolve() else None
 
         events: list[Event] = []
-        for data_file in self._base.rglob("conversations-v3-*/*.data"):
-            stat = data_file.stat()
-            ts = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-            session_id = data_file.stem
-
-            if derived_key:
-                raw_text = _decrypt_file(data_file, derived_key)
-                if raw_text:
-                    events.extend(self._parse_conversation(raw_text, session_id, data_file))
-                    continue
-
-            # Can't decrypt; emit a stub so the file at least appears in the timeline
-            events.append(Event(
-                timestamp=ts,
-                tool=self.name,
-                role="system",
-                content="[encrypted: decryption key unavailable]",
-                session_id=session_id,
-                source_file=data_file,
-                metadata={"encrypted": True},
-            ))
-        return events
-
-    def _parse_conversation(self, text: str, session_id: str, path: Path) -> list[Event]:
-        events: list[Event] = []
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            return []
-
-        mapping = data.get("mapping", {})
-        for node in mapping.values():
-            msg = node.get("message")
-            if not isinstance(msg, dict):
+        for path in sorted(self._base.rglob("conversations-v3-*/*.data")):
+            modified = datetime.fromtimestamp(path.stat().st_mtime, tz=UTC)
+            text = _decrypt_file(path, key) if key else None
+            messages = self._parse_conversation(text, path, modified) if text else []
+            if messages:
+                events.extend(messages)
                 continue
-            author = msg.get("author", {}).get("role", "")
-            if author not in ("user", "assistant"):
-                continue
-            content_obj = msg.get("content", {})
-            parts = content_obj.get("parts", []) if isinstance(content_obj, dict) else []
-            text_parts = [p for p in parts if isinstance(p, str) and p.strip()]
-            if not text_parts:
-                continue
-            content = "\n".join(text_parts)
-
-            created_ts = msg.get("create_time")
-            ts = (
-                datetime.fromtimestamp(created_ts, tz=timezone.utc)
-                if isinstance(created_ts, (int, float))
-                else datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            # List the file anyway, so the timeline shows that a conversation exists.
+            events.append(
+                Event(
+                    timestamp=modified,
+                    tool=self.name,
+                    role="system",
+                    content="[encrypted: could not be read]",
+                    session_id=path.stem,
+                    source_file=path,
+                    metadata={"encrypted": True},
+                )
             )
-            events.append(Event(
-                timestamp=ts,
-                tool=self.name,
-                role=author,
-                content=content,
-                session_id=session_id,
-                source_file=path,
-                metadata={},
-            ))
         return events
+
+    def _parse_conversation(self, text: str, path: Path, modified: datetime) -> list[Event]:
+        try:
+            mapping = json.loads(text)["mapping"]
+            nodes = list(mapping.values())
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            return []
+
+        events: list[Event] = []
+        for node in nodes:
+            message = node.get("message") if isinstance(node, dict) else None
+            if not isinstance(message, dict):
+                continue
+            author = message.get("author")
+            role = author.get("role") if isinstance(author, dict) else None
+            content = message.get("content")
+            parts = content.get("parts") if isinstance(content, dict) else None
+            if role not in ("user", "assistant") or not isinstance(parts, list):
+                continue
+            body = "\n".join(part for part in parts if isinstance(part, str) and part.strip())
+            if not body:
+                continue
+            events.append(
+                Event(
+                    timestamp=parse_timestamp(message.get("create_time")) or modified,
+                    tool=self.name,
+                    role=role,
+                    content=body,
+                    session_id=path.stem,
+                    source_file=path,
+                )
+            )
+        return events
+
+
+def _get_keychain_key() -> bytes | None:
+    for service in _KEYCHAIN_SERVICES:
+        try:
+            result = subprocess.run(
+                ["security", "find-generic-password", "-w", "-s", service],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        password = result.stdout.strip()
+        if result.returncode == 0 and password:
+            return hashlib.pbkdf2_hmac("sha1", password.encode(), _SALT, _ITERATIONS, _KEY_LENGTH)
+    return None
+
+
+def _decrypt_file(path: Path, key: bytes) -> str | None:
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    except ImportError:
+        logger.warning('ChatGPT decryption needs an extra: pip install -e ".[chatgpt-decrypt]"')
+        return None
+
+    try:
+        raw = path.read_bytes()
+        if not raw.startswith(_PREFIX):
+            return None
+        body = raw[len(_PREFIX) :]
+        decryptor = Cipher(algorithms.AES(key), modes.CBC(body[:_BLOCK_SIZE])).decryptor()
+        plaintext = decryptor.update(body[_BLOCK_SIZE:]) + decryptor.finalize()
+        padding = plaintext[-1] if plaintext else 0
+        if not 1 <= padding <= _BLOCK_SIZE or plaintext[-padding:] != bytes([padding]) * padding:
+            return None  # wrong key
+        return plaintext[:-padding].decode("utf-8")
+    except (OSError, ValueError) as e:
+        logger.warning("Cannot decrypt %s: %s", path, e)
+        return None

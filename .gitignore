@@ -48,3 +48,7 @@ demo/
 *.jsonl.out
 timeline_*.json
 timeline_*.csv
+/*.json
+/*.jsonl
+/*.csv
+/*.txt

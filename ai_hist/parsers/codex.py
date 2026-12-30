@@ -3,131 +3,108 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from contextlib import closing
-from datetime import datetime, timezone
 from pathlib import Path
 
 from ai_hist.models import Event
 from ai_hist.parsers.base import Parser
+from ai_hist.parsers.common import open_evidence_db, parse_timestamp
 
 logger = logging.getLogger(__name__)
 
-
-def _parse_ts(val: int | float | str | None) -> datetime | None:
-    if val is None:
-        return None
-    if isinstance(val, (int, float)):
-        try:
-            return datetime.fromtimestamp(val / 1000 if val > 1e10 else val, tz=timezone.utc)
-        except (OSError, ValueError):
-            return None
-    if isinstance(val, str):
-        try:
-            return datetime.fromisoformat(val.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    return None
+_THREADS_DB = "state_5.sqlite"
+_LOGS_DB = "logs_2.sqlite"
 
 
 class CodexParser(Parser):
+    """Reads Codex CLI's databases, which hold the first prompt of a thread and some logs.
+
+    Full conversations are in ~/.codex/sessions/**/rollout-*.jsonl. This doesn't read them yet.
+    """
+
     name = "codex"
     display_name = "Codex CLI"
     stable = False
 
-    @property
-    def _base(self) -> Path:
-        return self.home / ".codex"
+    def _databases(self) -> list[Path]:
+        paths = (self.home / ".codex" / name for name in (_THREADS_DB, _LOGS_DB))
+        return [path for path in paths if path.exists()]
 
     def is_available(self) -> bool:
-        return (self._base / "state_5.sqlite").exists()
+        return bool(self._databases())
 
     def parse(self) -> list[Event]:
-        events: list[Event] = []
-        events.extend(self._parse_threads())
-        events.extend(self._parse_logs())
-        return events
+        return [event for path in self._databases() for event in self.parse_file(path)]
 
-    def _parse_threads(self) -> list[Event]:
-        db = self._base / "state_5.sqlite"
-        if not db.exists():
-            return []
-        events: list[Event] = []
+    def parse_file(self, path: Path) -> list[Event]:
         try:
-            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-                rows = conn.execute(
-                    "SELECT id, title, first_user_message, model, cwd, created_at FROM threads"
-                ).fetchall()
-        except sqlite3.Error as e:
-            logger.warning("Cannot read Codex state DB: %s", e)
+            if path.name == _THREADS_DB:
+                return self._parse_threads(path)
+            return self._parse_logs(path)
+        except (sqlite3.Error, OSError) as e:
+            logger.warning("Cannot read Codex database %s: %s", path, e)
             return []
 
-        for thread_id, title, first_msg, model, cwd, created_ts in rows:
-            ts = _parse_ts(created_ts)
-            if ts is None:
-                continue
-            content = first_msg or title or ""
-            if not content.strip():
-                continue
-            meta: dict = {}
-            if model:
-                meta["model"] = model
-            if cwd:
-                meta["cwd"] = cwd
-            events.append(Event(
-                timestamp=ts,
-                tool=self.name,
-                role="user",
-                content=content.strip(),
-                session_id=str(thread_id),
-                source_file=db,
-                metadata=meta,
-            ))
-        return events
+    def _parse_threads(self, path: Path) -> list[Event]:
+        with open_evidence_db(path) as conn:
+            rows = conn.execute(
+                "SELECT id, title, first_user_message, model, cwd, created_at FROM threads"
+            ).fetchall()
 
-    def _parse_logs(self) -> list[Event]:
-        db = self._base / "logs_2.sqlite"
-        if not db.exists():
-            return []
         events: list[Event] = []
-        try:
-            with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as conn:
-                # The logs table may have a feedback_log_body column with JSON content
-                cols = [
-                    row[1]
-                    for row in conn.execute("PRAGMA table_info(logs)").fetchall()
-                ]
-                if not cols:
-                    return []
-                has_body = "feedback_log_body" in cols
-                ts_col = "created_at" if "created_at" in cols else None
-                if not has_body or ts_col is None:
-                    return []
-                rows = conn.execute(
-                    f"SELECT {ts_col}, feedback_log_body FROM logs"
-                ).fetchall()
-        except sqlite3.Error as e:
-            logger.warning("Cannot read Codex logs DB: %s", e)
-            return []
-
-        for created_ts, body in rows:
-            ts = _parse_ts(created_ts)
-            if ts is None or not body:
+        for thread_id, title, first_message, model, cwd, created_at in rows:
+            timestamp = parse_timestamp(created_at)
+            content = str(first_message or title or "").strip()
+            if timestamp is None or not content:
                 continue
-            try:
-                data = json.loads(body) if isinstance(body, str) else {}
-                content = data.get("content") or data.get("text") or str(body)
-            except (json.JSONDecodeError, TypeError):
-                content = str(body)
-            content = content.strip()
-            if not content:
-                continue
-            events.append(Event(
-                timestamp=ts,
-                tool=self.name,
-                role="system",
-                content=content,
-                session_id="",
-                source_file=db,
-                metadata={},
-            ))
+            metadata = {key: value for key, value in (("model", model), ("cwd", cwd)) if value}
+            events.append(
+                Event(
+                    timestamp=timestamp,
+                    tool=self.name,
+                    role="user",
+                    content=content,
+                    session_id=str(thread_id),
+                    source_file=path,
+                    metadata=metadata,
+                )
+            )
         return events
+
+    def _parse_logs(self, path: Path) -> list[Event]:
+        with open_evidence_db(path) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(logs)")}
+            if not {"created_at", "feedback_log_body"} <= columns:
+                logger.warning("%s: unknown layout, no logs read", path)
+                return []
+            rows = conn.execute("SELECT created_at, feedback_log_body FROM logs").fetchall()
+
+        events: list[Event] = []
+        for created_at, body in rows:
+            timestamp = parse_timestamp(created_at)
+            content = _log_text(body)
+            if timestamp is None or not content:
+                continue
+            events.append(
+                Event(
+                    timestamp=timestamp,
+                    tool=self.name,
+                    role="system",
+                    content=content,
+                    session_id="",
+                    source_file=path,
+                )
+            )
+        return events
+
+
+def _log_text(body: object) -> str:
+    """Return the message inside a JSON log body, or the body itself."""
+    if not isinstance(body, str):
+        return ""
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, RecursionError):
+        return body.strip()
+    if isinstance(data, dict):
+        body = data.get("content") or data.get("text") or body
+    return str(body).strip()
